@@ -45,7 +45,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p work/repo
+          mkdir -p work/repo work/upload work/meta
           if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release create "$RELEASE_TAG" --latest=false \
               --title "Pacman repository" \
@@ -61,10 +61,11 @@ jobs:
           FORCE_REBUILD: ${{ inputs.force_rebuild || 'false' }}
         run: |
           docker run --rm \
-            -v "$GITHUB_WORKSPACE:/work" \
+            -v "$GITHUB_WORKSPACE/work:/work" \
+            -v "$GITHUB_WORKSPACE:/src:ro" \
             -e REPO_NAME -e FORCE_REBUILD -e GPG_PRIVATE_KEY \
             archlinux:base-devel \
-            bash /work/scripts/build.sh
+            bash /src/scripts/build.sh
           cat work/meta/summary.md >> "$GITHUB_STEP_SUMMARY" || true
 
       - name: 上传到 Release 并清理旧版本

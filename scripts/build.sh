@@ -90,7 +90,7 @@ builder_main() {
       log "已是最新: $pkg  ($old)"
       summary+=("| $pkg | $old | $new | ✅ 已是最新 |")
     fi
-  done < "$WORK/packages.txt"
+  done < "/src/packages.txt"
 
   # 4. 编译
   local failed=()
