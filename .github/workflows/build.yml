@@ -1,0 +1,106 @@
+name: Build AUR packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: "强制重新编译 packages.txt 中的全部包"
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - packages.txt
+      - scripts/**
+      - .github/workflows/build.yml
+  schedule:
+    - cron: "0 19 * * *" # 每天北京时间 03:00 检查更新
+
+permissions:
+  contents: write
+
+concurrency:
+  group: aur-build
+  cancel-in-progress: false
+
+env:
+  REPO_NAME: aur-cloud # pacman.conf 里的 [仓库名]
+  RELEASE_TAG: repo # 存放软件包的 Release 标签
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 释放磁盘空间
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          docker image prune -af >/dev/null || true
+          df -h /
+
+      - name: 准备 Release 并下载现有数据库
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p work/repo
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --latest=false \
+              --title "Pacman repository" \
+              --notes "由 GitHub Actions 自动编译的 AUR 软件包仓库，请勿手动修改。"
+          fi
+          gh release download "$RELEASE_TAG" -D work/repo \
+            -p "$REPO_NAME.db.tar.gz*" -p "$REPO_NAME.files.tar.gz*" \
+            || echo "尚无数据库，将进行首次构建"
+
+      - name: 在 Arch Linux 容器中编译
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild || 'false' }}
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/work" \
+            -e REPO_NAME -e FORCE_REBUILD -e GPG_PRIVATE_KEY \
+            archlinux:base-devel \
+            bash /work/scripts/build.sh
+          cat work/meta/summary.md >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: 上传到 Release 并清理旧版本
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd work/upload
+          shopt -s nullglob
+          pkgs=(*.pkg.tar.zst *.pkg.tar.zst.sig)
+          if (( ${#pkgs[@]} == 0 )); then
+            echo "没有新包，跳过上传"
+            exit 0
+          fi
+
+          # 先传包，再传数据库，避免客户端看到引用了尚不存在文件的数据库
+          gh release upload "$RELEASE_TAG" --clobber "${pkgs[@]}"
+          gh release upload "$RELEASE_TAG" --clobber "$REPO_NAME".db* "$REPO_NAME".files*
+
+          # 安全检查：确认上传后的文件名没有被 GitHub 改写
+          assets=$(gh release view "$RELEASE_TAG" --json assets -q '.assets[].name')
+          for f in *; do
+            grep -qxF "$f" <<<"$assets" || { echo "::error::Release 中找不到 $f（文件名可能被改写），停止清理"; exit 1; }
+          done
+
+          # 删除数据库中已不再引用的旧版本包
+          while read -r a; do
+            case "$a" in "$REPO_NAME".db*|"$REPO_NAME".files*) continue ;; esac
+            if ! grep -qxF "$a" ../meta/keep.txt; then
+              echo "删除旧文件 $a"
+              gh release delete-asset "$RELEASE_TAG" "$a" -y
+            fi
+          done <<<"$assets"
+
+      - name: 检查编译失败
+        run: |
+          if [[ -s work/meta/failed.txt ]]; then
+            echo "::error::以下包编译失败：$(tr '\n' ' ' < work/meta/failed.txt)"
+            exit 1
+          fi
